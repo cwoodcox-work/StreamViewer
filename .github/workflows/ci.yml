@@ -1,0 +1,28 @@
+name: CI
+
+# Build-check the viewer on pushes to main and on PRs, so a broken build is
+# caught before it can be tagged for release.
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: pc-viewer
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux GUI deps (minifb: wayland + xkbcommon)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pc-viewer
+      - name: Build
+        run: cargo build --release --locked
