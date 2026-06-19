@@ -3,6 +3,10 @@
 //! Connects to the console (TCP 7766), receives a stream of length-prefixed
 //! JPEG frames, decodes them and shows a live window.
 //!
+//! Protocol v2 handshake (console -> PC, once per connection, before any frame):
+//!   [4 bytes] magic "SSMS"
+//!   [1 byte ] protocol version (must equal PROTOCOL_VERSION)
+//!
 //! Multi-strip wire protocol (console -> PC), repeated per frame:
 //!   [4 bytes BE] outerLen (number of bytes that follow)
 //!   [2 bytes BE] full frame width W
@@ -11,12 +15,17 @@
 //!   then N times:
 //!     [2 bytes BE] strip Y offset (row in the full frame)
 //!     [2 bytes BE] strip height
-//!     [4 bytes BE] jpeg length
-//!     [jpeg bytes] a complete baseline JPEG (W x stripHeight)
+//!     [1 byte    ] strip type (STRIP_TYPE_UNCHANGED | STRIP_TYPE_JPEG)
+//!     if STRIP_TYPE_JPEG:
+//!       [4 bytes BE] jpeg length
+//!       [jpeg bytes] a complete baseline JPEG (W x stripHeight)
 //!
 //! The console splits each frame into N horizontal strips and JPEG-encodes them
 //! in parallel across its CPU cores; we decode each strip and blit it into the
-//! full frame buffer at its row offset.
+//! full frame buffer at its row offset. A strip that is byte-identical to the
+//! previous frame arrives as STRIP_TYPE_UNCHANGED with no payload, so we keep a
+//! PERSISTENT frame buffer across frames and only overwrite the strips that
+//! actually changed (this is what makes a static screen near-free on the wire).
 //!
 //! Usage:
 //!   wiiu-tv-viewer <console-ip[:port]>
@@ -34,11 +43,22 @@ use std::io::{Cursor, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use minifb::{Key, KeyRepeat, Scale, ScaleMode, Window, WindowOptions};
 
 const DEFAULT_PORT: u16 = 7766;
+
+// Protocol handshake (must match capture.h). The console sends these once per
+// connection before any frame; we refuse a stream that doesn't match rather
+// than misparse it (e.g. an old v1 console, whose first 4 bytes are a frame
+// length, never spell "SSMS").
+const STREAM_MAGIC: &[u8; 4] = b"SSMS";
+const PROTOCOL_VERSION: u8 = 2;
+
+// Per-strip type byte (protocol v2; must match capture.h STRIP_TYPE_*).
+const STRIP_TYPE_UNCHANGED: u8 = 0x00;
+const STRIP_TYPE_JPEG: u8 = 0x01;
 
 // Control bytes sent back up the TCP link (must match capture.h CTRL_*).
 const CTRL_MODE_PERFORMANCE: u8 = 0x01;
@@ -164,41 +184,127 @@ fn blit_strip(jpeg: &[u8], frame: &mut [u32], w: usize, h: usize, strip_y: usize
     true
 }
 
-/// Parse one multi-strip payload (without the leading outerLen) into a Frame.
-fn decode_frame(payload: &[u8]) -> Option<Frame> {
-    if payload.len() < 5 {
-        return None;
-    }
-    let w = rd_u16_be(payload, 0);
-    let h = rd_u16_be(payload, 2);
-    let n = payload[4] as usize;
-    if w == 0 || h == 0 || n == 0 {
-        return None;
-    }
-    let mut buffer = vec![0u32; w * h];
-    let mut off = 5;
-    for _ in 0..n {
-        if off + 8 > payload.len() {
-            return None;
-        }
-        let strip_y = rd_u16_be(payload, off);
-        let _strip_h = rd_u16_be(payload, off + 2);
-        let jlen = rd_u32_be(payload, off + 4);
-        off += 8;
-        if off + jlen > payload.len() {
-            return None;
-        }
-        if !blit_strip(&payload[off..off + jlen], &mut buffer, w, h, strip_y) {
-            return None;
-        }
-        off += jlen;
-    }
-    Some(Frame { width: w, height: h, buffer })
+/// Stats from applying one frame, for instrumentation.
+struct FrameStats {
+    strips: usize,  // total strips in the frame
+    skipped: usize, // strips sent as UNCHANGED (no JPEG)
 }
 
-/// Read multi-strip frames until the socket errors. Each decoded frame overwrites
-/// the single shared slot (older undisplayed frames are dropped).
+/// Holds the persistent frame buffer that survives across frames. UNCHANGED
+/// strips are left untouched; only JPEG strips are blitted in. Reset (a fresh
+/// buffer) per connection, where the console guarantees a full keyframe.
+struct Assembler {
+    buf: Vec<u32>,
+    w: usize,
+    h: usize,
+}
+
+impl Assembler {
+    fn new() -> Self {
+        Assembler { buf: Vec::new(), w: 0, h: 0 }
+    }
+
+    /// Apply one multi-strip payload (without the leading outerLen) onto the
+    /// persistent buffer. Returns per-frame stats, or None on a malformed frame.
+    fn apply(&mut self, payload: &[u8]) -> Option<FrameStats> {
+        if payload.len() < 5 {
+            return None;
+        }
+        let w = rd_u16_be(payload, 0);
+        let h = rd_u16_be(payload, 2);
+        let n = payload[4] as usize;
+        if w == 0 || h == 0 || n == 0 {
+            return None;
+        }
+        // A resolution change reallocates the buffer; the console always sends a
+        // full keyframe on the first frame at a new size, so it gets fully painted.
+        if w != self.w || h != self.h || self.buf.len() != w * h {
+            self.buf = vec![0u32; w * h];
+            self.w = w;
+            self.h = h;
+        }
+
+        let mut off = 5;
+        let mut skipped = 0;
+        for _ in 0..n {
+            if off + 5 > payload.len() {
+                return None;
+            }
+            let strip_y = rd_u16_be(payload, off);
+            let _strip_h = rd_u16_be(payload, off + 2);
+            let strip_type = payload[off + 4];
+            off += 5;
+            match strip_type {
+                STRIP_TYPE_UNCHANGED => {
+                    skipped += 1; // leave this region of the persistent buffer alone
+                }
+                STRIP_TYPE_JPEG => {
+                    if off + 4 > payload.len() {
+                        return None;
+                    }
+                    let jlen = rd_u32_be(payload, off);
+                    off += 4;
+                    if off + jlen > payload.len() {
+                        return None;
+                    }
+                    if !blit_strip(&payload[off..off + jlen], &mut self.buf, w, h, strip_y) {
+                        return None;
+                    }
+                    off += jlen;
+                }
+                other => {
+                    eprintln!("unknown strip type {other:#04x}; reconnecting");
+                    return None;
+                }
+            }
+        }
+        Some(FrameStats { strips: n, skipped })
+    }
+
+    /// A display snapshot of the current persistent buffer.
+    fn snapshot(&self) -> Frame {
+        Frame { width: self.w, height: self.h, buffer: self.buf.clone() }
+    }
+}
+
+/// Read and validate the protocol handshake. Returns Err on a magic/version
+/// mismatch so the caller refuses the stream instead of misparsing it.
+fn read_handshake(stream: &mut TcpStream) -> std::io::Result<()> {
+    let mut hs = [0u8; 5];
+    stream.read_exact(&mut hs)?;
+    if &hs[0..4] != STREAM_MAGIC {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "bad handshake magic {:02x?} (old/incompatible console?)",
+                &hs[0..4]
+            ),
+        ));
+    }
+    if hs[4] != PROTOCOL_VERSION {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "console protocol v{}, this viewer needs v{PROTOCOL_VERSION}",
+                hs[4]
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Read multi-strip frames until the socket errors. Each frame is applied onto a
+/// persistent buffer (UNCHANGED strips kept), then a snapshot overwrites the
+/// single shared slot (older undisplayed frames are dropped). A per-second line
+/// of effective FPS / bytes-per-frame / % strips skipped is logged to stderr.
 fn read_frames(mut stream: TcpStream, shared: &Shared) {
+    let mut asm = Assembler::new();
+    // Rolling 1-second instrumentation window.
+    let mut win_start = Instant::now();
+    let mut win_frames = 0u32;
+    let mut win_bytes = 0u64; // outerLen bytes actually received on the wire
+    let mut win_strips = 0u64;
+    let mut win_skipped = 0u64;
     loop {
         if shared.shutdown.load(Ordering::Relaxed) {
             return;
@@ -219,8 +325,35 @@ fn read_frames(mut stream: TcpStream, shared: &Shared) {
             eprintln!("stream ended mid-frame: {e}");
             return;
         }
-        if let Some(frame) = decode_frame(&payload) {
-            *shared.latest.lock().unwrap() = Some(frame); // drops any previous undisplayed frame
+        match asm.apply(&payload) {
+            Some(stats) => {
+                *shared.latest.lock().unwrap() = Some(asm.snapshot()); // drops previous undisplayed
+                win_frames += 1;
+                win_bytes += len as u64;
+                win_strips += stats.strips as u64;
+                win_skipped += stats.skipped as u64;
+            }
+            None => return, // malformed frame -> drop the connection and reconnect
+        }
+
+        let elapsed = win_start.elapsed();
+        if elapsed >= Duration::from_secs(1) && win_frames > 0 {
+            let fps = win_frames as f64 / elapsed.as_secs_f64();
+            let kb_per_frame = (win_bytes as f64 / win_frames as f64) / 1024.0;
+            let skip_pct = if win_strips > 0 {
+                win_skipped as f64 * 100.0 / win_strips as f64
+            } else {
+                0.0
+            };
+            eprintln!(
+                "viewer: {fps:.1} fps | {kb_per_frame:.1} KB/frame | {skip_pct:.0}% strips skipped | {}x{}",
+                asm.w, asm.h
+            );
+            win_start = Instant::now();
+            win_frames = 0;
+            win_bytes = 0;
+            win_strips = 0;
+            win_skipped = 0;
         }
     }
 }
@@ -229,13 +362,20 @@ fn read_frames(mut stream: TcpStream, shared: &Shared) {
 fn reader_thread(addr: String, shared: Arc<Shared>) {
     while !shared.shutdown.load(Ordering::Relaxed) {
         match TcpStream::connect(&addr) {
-            Ok(stream) => {
+            Ok(mut stream) => {
                 stream.set_nodelay(true).ok();
+                // Validate the protocol handshake before anything else; refuse a
+                // mismatched/old console rather than misparsing its frames.
+                if let Err(e) = read_handshake(&mut stream) {
+                    eprintln!("handshake with {addr} failed: {e}");
+                    std::thread::sleep(Duration::from_millis(1000));
+                    continue;
+                }
                 // Stash a write clone so the UI thread can send control bytes.
                 if let Ok(w) = stream.try_clone() {
                     *shared.tx.lock().unwrap() = Some(w);
                 }
-                println!("connected to {addr}");
+                println!("connected to {addr} (protocol v{PROTOCOL_VERSION})");
                 read_frames(stream, &shared);
                 *shared.tx.lock().unwrap() = None;
             }

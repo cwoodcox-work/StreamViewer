@@ -32,9 +32,17 @@ The original Phase-2 tool: connects, grabs a single raw frame and writes
 `frame.png`. Superseded by `pc-viewer` and kept only for reference; it is not
 compatible with the live streaming protocol.
 
-## Wire protocol
+## Wire protocol (v2)
 
-Multi-strip frames, repeated:
+One-time handshake on connect (console -> PC), so the viewer refuses an
+incompatible console instead of misparsing its frames:
+
+```
+[4 bytes] magic "SSMS"
+[1 byte ] protocol version (currently 2)
+```
+
+Then multi-strip frames, repeated:
 
 ```
 [4 bytes BE] outerLen
@@ -44,10 +52,23 @@ Multi-strip frames, repeated:
   per strip:
     [2 bytes BE] strip Y offset
     [2 bytes BE] strip height
-    [4 bytes BE] jpeg length
-    [jpeg bytes] baseline JPEG (W x stripHeight)
+    [1 byte    ] strip type: 0x00 UNCHANGED (no payload) | 0x01 JPEG
+    if JPEG:
+      [4 bytes BE] jpeg length
+      [jpeg bytes] baseline JPEG (W x stripHeight)
 ```
 
 The console splits each frame into N horizontal strips encoded in parallel
 across its CPU cores; the viewer decodes each strip and blits it into the full
 frame at its row offset.
+
+**Dirty-strip skipping:** the console hashes each strip's source pixels and, when
+a strip is byte-identical to the previous frame, sends a 1-byte `UNCHANGED`
+marker instead of re-encoding/re-sending the JPEG. The viewer keeps a persistent
+frame buffer and only overwrites the strips that changed, so a static screen
+(menu, paused game, HUD) costs almost nothing on the wire. The first frame of
+each connection and the first frame after any resolution change are always sent
+full (all strips JPEG) so the viewer has a complete baseline.
+
+The viewer logs a per-second line to stderr — effective FPS, KB/frame, and the
+percentage of strips skipped — for measuring the bandwidth win.
