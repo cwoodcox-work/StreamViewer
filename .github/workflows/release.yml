@@ -1,0 +1,53 @@
+name: Release
+
+# Cut a release when a version tag (e.g. v1.1.0) is pushed: build the viewer for
+# Linux and Windows and publish a GitHub release with both binaries attached.
+on:
+  push:
+    tags:
+      - 'v*'
+
+# Needed for softprops/action-gh-release to create the release + generate notes.
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            bin: wiiu-tv-viewer
+            asset: wiiu-tv-viewer-linux-x86_64
+          - os: windows-2022
+            bin: wiiu-tv-viewer.exe
+            asset: wiiu-tv-viewer-windows-x86_64.exe
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: pc-viewer
+    steps:
+      - uses: actions/checkout@v4
+      - name: "Install Linux GUI deps (minifb: wayland + xkbcommon)"
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pc-viewer
+      - name: Build
+        run: cargo build --release --locked
+      - name: Stage asset
+        shell: bash
+        run: cp "target/release/${{ matrix.bin }}" "${{ matrix.asset }}"
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          name: StreamViewer ${{ github.ref_name }}
+          files: pc-viewer/${{ matrix.asset }}
