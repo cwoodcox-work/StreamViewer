@@ -1,0 +1,12 @@
+[package]
+name = "wiiu-tv-receiver"
+version = "0.1.0"
+edition = "2021"
+description = "Receives one raw TV frame from the SwipSwapMeStream Wii U plugin and saves it as a PNG (Phase 2)"
+
+[[bin]]
+name = "wiiu-tv-receiver"
+path = "src/main.rs"
+
+[dependencies]
+png = "0.17"

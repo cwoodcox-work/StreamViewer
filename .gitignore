@@ -1,0 +1,21 @@
+# Rust build output
+target/
+
+# Test artifacts
+frame.png
+
+# The Wii U plugin is its own git repository (a GPLv3 fork of SwipSwapMe);
+# it is tracked separately, not in this PC-tools repo.
+plugin/
+
+# Read-only third-party reference SDKs (wut, WUPS, etc.) - not redistributed.
+reference/
+
+# Editor / OS noise
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Local Claude Code settings
+.claude/
