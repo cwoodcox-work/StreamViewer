@@ -3,6 +3,7 @@ target/
 
 # Test artifacts
 frame.png
+*.log
 
 # The Wii U plugin is its own git repository (a GPLv3 fork of SwipSwapMe);
 # it is tracked separately, not in this PC-tools repo.
