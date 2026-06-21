@@ -1,11 +1,13 @@
-//! Phase 3 live viewer for the SwipSwapMeStream Wii U plugin.
+//! Live viewer for the SwipSwapMeStream Wii U plugin.
 //!
 //! Connects to the console (TCP 7766), receives a stream of length-prefixed
 //! JPEG frames, decodes them and shows a live window.
 //!
-//! Protocol v2 handshake (console -> PC, once per connection, before any frame):
-//!   [4 bytes] magic "SSMS"
-//!   [1 byte ] protocol version (must equal PROTOCOL_VERSION)
+//! Protocol v3 handshake (console -> PC, once per connection, before any frame):
+//!   [4 bytes]    magic "SSMS"
+//!   [1 byte ]    protocol version (must equal PROTOCOL_VERSION)
+//!   [2 bytes BE] native width   (TV resolution; encoded frames upscale to this)
+//!   [2 bytes BE] native height
 //!
 //! Multi-strip wire protocol (console -> PC), repeated per frame:
 //!   [4 bytes BE] outerLen (number of bytes that follow)
@@ -27,6 +29,10 @@
 //! PERSISTENT frame buffer across frames and only overwrite the strips that
 //! actually changed (this is what makes a static screen near-free on the wire).
 //!
+//! The encoded resolution changes with the console's adaptive band, but we always
+//! resample each frame up to the native resolution from the handshake, so the
+//! window is sized to native once and stays fixed across band changes.
+//!
 //! Usage:
 //!   wiiu-tv-viewer <console-ip[:port]>
 //!
@@ -34,8 +40,9 @@
 //!   - Exactly ONE frame is held between the reader and UI threads (latest
 //!     wins, older frames are dropped). Memory is bounded regardless of UI
 //!     stalls, so the socket reader can never run memory away.
-//!   - The window is created once and minifb scales each frame to it; we never
-//!     recreate the window mid-stream.
+//!   - The window is sized to the native resolution and not recreated mid-stream
+//!     (only if a reconnect reports a different native size); we always feed
+//!     minifb a buffer matching the window so its (Wayland-buggy) scaler is unused.
 //!   - The reader auto-reconnects, so launching a game on the console (which
 //!     drops and reopens its server) recovers on its own.
 
@@ -51,12 +58,12 @@ const DEFAULT_PORT: u16 = 7766;
 
 // Protocol handshake (must match capture.h). The console sends these once per
 // connection before any frame; we refuse a stream that doesn't match rather
-// than misparse it (e.g. an old v1 console, whose first 4 bytes are a frame
-// length, never spell "SSMS").
+// than misparse it (e.g. an old console, whose first 4 bytes are a frame length,
+// never spell "SSMS"). v3 adds native width/height after the version byte.
 const STREAM_MAGIC: &[u8; 4] = b"SSMS";
-const PROTOCOL_VERSION: u8 = 2;
+const PROTOCOL_VERSION: u8 = 3;
 
-// Per-strip type byte (protocol v2; must match capture.h STRIP_TYPE_*).
+// Per-strip type byte (must match capture.h STRIP_TYPE_*).
 const STRIP_TYPE_UNCHANGED: u8 = 0x00;
 const STRIP_TYPE_JPEG: u8 = 0x01;
 
@@ -68,10 +75,6 @@ const CTRL_AUTO_ON: u8 = 0x10;
 const CTRL_AUTO_OFF: u8 = 0x11;
 const CTRL_QUALITY_UP: u8 = 0x20;
 const CTRL_QUALITY_DOWN: u8 = 0x21;
-// Integer upscale done by US (not minifb, whose Wayland scaler segfaults). The
-// window is created at the upscaled size and updated with a matching buffer, so
-// minifb only ever does a straight copy.
-const UPSCALE: usize = 2;
 // A JPEG frame is well under 1 MB; anything larger means a desync/garbage
 // length, so we bail and reconnect rather than allocate it.
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -88,6 +91,9 @@ struct Shared {
     // Write half of the current connection, for sending control bytes upstream.
     // None while disconnected.
     tx: Mutex<Option<TcpStream>>,
+    // Native (TV) resolution from the handshake; the display target the encoded
+    // frames are upscaled toward. None until the first successful handshake.
+    native: Mutex<Option<(usize, usize)>>,
 }
 
 /// Send a single control byte to the console, if connected.
@@ -103,21 +109,22 @@ fn read_u32_be(stream: &mut TcpStream) -> std::io::Result<u32> {
     Ok(u32::from_be_bytes(b))
 }
 
-/// Nearest-neighbour integer upscale of a packed-0RGB image into `out`.
-fn upscale(src: &[u32], w: usize, h: usize, factor: usize, out: &mut Vec<u32>) {
-    let ow = w * factor;
-    out.resize(ow * h * factor, 0);
-    for y in 0..h {
-        let src_row = &src[y * w..y * w + w];
-        for fy in 0..factor {
-            let dst_row = &mut out[(y * factor + fy) * ow..(y * factor + fy) * ow + ow];
-            for x in 0..w {
-                let v = src_row[x];
-                let base = x * factor;
-                for fx in 0..factor {
-                    dst_row[base + fx] = v;
-                }
-            }
+/// Nearest-neighbour resample of a packed-0RGB image from `sw`x`sh` to `dw`x`dh`
+/// into `out`. Unlike a fixed integer upscale this handles non-integer ratios
+/// (e.g. 426 -> 1280), so the display target can stay at native resolution while
+/// the encoded resolution changes with the adaptive band. (Phase 3 will replace
+/// this nearest-neighbour step with an edge-aware upscaler.)
+fn resample(src: &[u32], sw: usize, sh: usize, dw: usize, dh: usize, out: &mut Vec<u32>) {
+    out.resize(dw * dh, 0);
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return;
+    }
+    for dy in 0..dh {
+        let sy = dy * sh / dh;
+        let src_row = &src[sy * sw..sy * sw + sw];
+        let dst_row = &mut out[dy * dw..dy * dw + dw];
+        for dx in 0..dw {
+            dst_row[dx] = src_row[dx * sw / dw];
         }
     }
 }
@@ -267,16 +274,17 @@ impl Assembler {
     }
 }
 
-/// Read and validate the protocol handshake. Returns Err on a magic/version
-/// mismatch so the caller refuses the stream instead of misparsing it.
-fn read_handshake(stream: &mut TcpStream) -> std::io::Result<()> {
-    let mut hs = [0u8; 5];
+/// Read and validate the protocol handshake. Returns the native (TV) resolution,
+/// or Err on a magic/version mismatch so the caller refuses the stream instead of
+/// misparsing it.
+fn read_handshake(stream: &mut TcpStream) -> std::io::Result<(usize, usize)> {
+    let mut hs = [0u8; 9];
     stream.read_exact(&mut hs)?;
     if &hs[0..4] != STREAM_MAGIC {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
-                "bad handshake magic {:02x?} (old/incompatible console?)",
+                "bad stream header id {:02x?} (old/incompatible console?)",
                 &hs[0..4]
             ),
         ));
@@ -290,7 +298,15 @@ fn read_handshake(stream: &mut TcpStream) -> std::io::Result<()> {
             ),
         ));
     }
-    Ok(())
+    let native_w = ((hs[5] as usize) << 8) | hs[6] as usize;
+    let native_h = ((hs[7] as usize) << 8) | hs[8] as usize;
+    if native_w == 0 || native_h == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream header dimensions are zero",
+        ));
+    }
+    Ok((native_w, native_h))
 }
 
 /// Read multi-strip frames until the socket errors. Each frame is applied onto a
@@ -366,16 +382,20 @@ fn reader_thread(addr: String, shared: Arc<Shared>) {
                 stream.set_nodelay(true).ok();
                 // Validate the protocol handshake before anything else; refuse a
                 // mismatched/old console rather than misparsing its frames.
-                if let Err(e) = read_handshake(&mut stream) {
-                    eprintln!("handshake with {addr} failed: {e}");
-                    std::thread::sleep(Duration::from_millis(1000));
-                    continue;
-                }
+                let (nw, nh) = match read_handshake(&mut stream) {
+                    Ok(dims) => dims,
+                    Err(e) => {
+                        eprintln!("stream setup with {addr} failed: {e}");
+                        std::thread::sleep(Duration::from_millis(1000));
+                        continue;
+                    }
+                };
+                *shared.native.lock().unwrap() = Some((nw, nh));
                 // Stash a write clone so the UI thread can send control bytes.
                 if let Ok(w) = stream.try_clone() {
                     *shared.tx.lock().unwrap() = Some(w);
                 }
-                println!("connected to {addr} (protocol v{PROTOCOL_VERSION})");
+                println!("connected to {addr} (protocol v{PROTOCOL_VERSION}, native {nw}x{nh})");
                 read_frames(stream, &shared);
                 *shared.tx.lock().unwrap() = None;
             }
@@ -405,6 +425,7 @@ fn main() {
         latest: Mutex::new(None),
         shutdown: AtomicBool::new(false),
         tx: Mutex::new(None),
+        native: Mutex::new(None),
     });
 
     {
@@ -416,7 +437,7 @@ fn main() {
     println!("controls:  1 Performance   2 Balanced   3 Quality");
     println!("           A toggle auto-quality   Up/Down nudge quality   Esc quit");
     println!("waiting for first frame from {addr} ...");
-    // Block until the first frame arrives so we know the window size.
+    // Block until the first frame arrives so we have something to show.
     let first = loop {
         if let Some(f) = shared.latest.lock().unwrap().take() {
             break f;
@@ -424,13 +445,13 @@ fn main() {
         std::thread::sleep(Duration::from_millis(20));
     };
 
-    // We upscale ourselves and always feed minifb a buffer that exactly matches
-    // the window size, so minifb never runs its (Wayland-buggy) scaler.
+    // We resample to the native size ourselves and feed minifb a buffer that
+    // exactly matches the window, so minifb never runs its (Wayland-buggy) scaler.
     let make_window = |nw: usize, nh: usize| -> Window {
         let mut w = Window::new(
             "Wii U TV stream",
-            nw * UPSCALE,
-            nh * UPSCALE,
+            nw,
+            nh,
             WindowOptions {
                 resize: false,
                 scale: Scale::X1,
@@ -443,9 +464,16 @@ fn main() {
         w
     };
 
-    let mut nw = first.width;
-    let mut nh = first.height;
-    let mut window = make_window(nw, nh);
+    // Window is sized to the native resolution from the handshake (set before any
+    // frame). The encoded resolution changes with the band, but we always resample
+    // up to native, so the window stays a fixed size and is never recreated on a
+    // band change (which previously also tripped a minifb/Wayland cleanup warning).
+    let (mut nat_w, mut nat_h) = shared
+        .native
+        .lock()
+        .unwrap()
+        .unwrap_or((first.width, first.height));
+    let mut window = make_window(nat_w, nat_h);
 
     let mut current = first;
     let mut scaled: Vec<u32> = Vec::new();
@@ -488,14 +516,18 @@ fn main() {
         if let Some(f) = shared.latest.lock().unwrap().take() {
             current = f;
         }
-        if current.width != nw || current.height != nh {
-            nw = current.width;
-            nh = current.height;
-            window = make_window(nw, nh);
+        // Native resolution only changes if we reconnect to a different console;
+        // recreate the window in that (rare) case.
+        if let Some((nw, nh)) = *shared.native.lock().unwrap() {
+            if nw != nat_w || nh != nat_h {
+                nat_w = nw;
+                nat_h = nh;
+                window = make_window(nat_w, nat_h);
+            }
         }
-        upscale(&current.buffer, nw, nh, UPSCALE, &mut scaled);
+        resample(&current.buffer, current.width, current.height, nat_w, nat_h, &mut scaled);
         window
-            .update_with_buffer(&scaled, nw * UPSCALE, nh * UPSCALE)
+            .update_with_buffer(&scaled, nat_w, nat_h)
             .expect("failed to update window");
     }
 

@@ -32,15 +32,22 @@ The original Phase-2 tool: connects, grabs a single raw frame and writes
 `frame.png`. Superseded by `pc-viewer` and kept only for reference; it is not
 compatible with the live streaming protocol.
 
-## Wire protocol (v2)
+## Wire protocol (v3)
 
 One-time handshake on connect (console -> PC), so the viewer refuses an
 incompatible console instead of misparsing its frames:
 
 ```
-[4 bytes] magic "SSMS"
-[1 byte ] protocol version (currently 2)
+[4 bytes]    magic "SSMS"
+[1 byte ]    protocol version (currently 3)
+[2 bytes BE] native width  (TV resolution, e.g. 1280)
+[2 bytes BE] native height (e.g. 720)
 ```
+
+Per-frame `width`/`height` are the (possibly downscaled) **encoded** dimensions;
+the viewer resamples each frame up to the **native** dimensions for display, so
+the window stays a fixed size even as the adaptive band changes the encoded
+resolution.
 
 Then multi-strip frames, repeated:
 
